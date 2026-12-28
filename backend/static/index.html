@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pemantauan Kebocoran Gas dan Asap</title>
+  <style>
+    :root {
+      --bg: #f6f7f8;
+      --surface: #ffffff;
+      --border: #dcdfe4;
+      --text: #181a1f;
+      --muted: #5b6270;
+      --aman-bg: #eaf6ee;
+      --aman-fg: #146c38;
+      --waspada-bg: #fff6e0;
+      --waspada-fg: #9a5b00;
+      --bahaya-bg: #fdecec;
+      --bahaya-fg: #b42318;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
+    }
+    header {
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 1.3rem;
+      font-weight: 650;
+    }
+    .meta {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .value {
+      font-size: 1.55rem;
+      font-weight: 700;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 1rem;
+      background: #eceff3;
+      color: var(--muted);
+    }
+    .badge.Aman { background: var(--aman-bg); color: var(--aman-fg); }
+    .badge.Waspada { background: var(--waspada-bg); color: var(--waspada-fg); }
+    .badge.Bahaya { background: var(--bahaya-bg); color: var(--bahaya-fg); }
+    .section-title {
+      margin: 0 0 10px;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    svg#chart {
+      width: 100%;
+      height: 180px;
+      display: block;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.8rem;
+    }
+    @media (max-width: 520px) {
+      .value { font-size: 1.35rem; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Sistem Deteksi Kebocoran Gas dan Asap</h1>
+      <div class="meta" id="server-info">Menghubungkan ke server...</div>
+    </header>
+
+    <section class="grid">
+      <div class="card">
+        <div class="label">Status Udara</div>
+        <div><span id="status-badge" class="badge">Menunggu data</span></div>
+      </div>
+      <div class="card">
+        <div class="label">Konsentrasi (MQ-2)</div>
+        <div class="value"><span id="ppm-val">-</span> <small style="font-size:0.85rem;font-weight:500;">ppm</small></div>
+      </div>
+      <div class="card">
+        <div class="label">Nilai Analog (ADC)</div>
+        <div class="value" id="adc-val">-</div>
+      </div>
+      <div class="card">
+        <div class="label">Perangkat / Pembaruan</div>
+        <div style="font-weight:600;" id="device-val">-</div>
+        <div class="meta" id="time-val">-</div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-bottom:16px;">
+      <h2 class="section-title">Grafik Riwayat Kadar Gas (ppm)</h2>
+      <svg id="chart" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
+      <div class="meta" id="threshold-info">Ambang batas: Waspada &ge; 300 ppm | Bahaya &ge; 700 ppm</div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Riwayat Pembacaan Terbaru</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Waktu</th>
+            <th>Perangkat</th>
+            <th>ADC</th>
+            <th>Kadar (ppm)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="history-body">
+          <tr><td colspan="5" style="color:var(--muted);">Belum ada data masuk.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    let thrWaspada = 300;
+    let thrBahaya = 700;
+
+    function fmtTime(ts) {
+      return new Date(ts * 1000).toLocaleTimeString('id-ID', { hour12: false });
+    }
+
+    function drawChart(items) {
+      const svg = document.getElementById('chart');
+      if (!items.length) {
+        svg.innerHTML = '<text x="300" y="95" text-anchor="middle" fill="#666" font-size="13">Menunggu kiriman data sensor...</text>';
+        return;
+      }
+      const w = 600, h = 180, pad = 16;
+      const maxVal = Math.max(thrBahaya + 150, ...items.map(i => i.ppm));
+      const yOf = v => h - pad - ((v / maxVal) * (h - pad * 2));
+      const xOf = idx => items.length === 1
+        ? w / 2
+        : pad + (idx / (items.length - 1)) * (w - pad * 2);
+
+      const pts = items.map((it, idx) => `${xOf(idx).toFixed(1)},${yOf(it.ppm).toFixed(1)}`).join(' ');
+      const yW = yOf(thrWaspada).toFixed(1);
+      const yB = yOf(thrBahaya).toFixed(1);
+
+      svg.innerHTML = `
+        <line x1="${pad}" y1="${yB}" x2="${w - pad}" y2="${yB}" stroke="#b42318" stroke-dasharray="4 4" stroke-width="1"/>
+        <line x1="${pad}" y1="${yW}" x2="${w - pad}" y2="${yW}" stroke="#9a5b00" stroke-dasharray="4 4" stroke-width="1"/>
+        <polyline fill="none" stroke="#181a1f" stroke-width="2" points="${pts}"/>
+      `;
+    }
+
+    async function refresh() {
+      try {
+        const [latRes, histRes] = await Promise.all([
+          fetch('/api/latest'),
+          fetch('/api/history')
+        ]);
+        const latData = await latRes.json();
+        const hist = await histRes.json();
+
+        thrWaspada = latData.threshold_waspada;
+        thrBahaya = latData.threshold_bahaya;
+        document.getElementById('threshold-info').textContent =
+          `Ambang batas: Waspada >= ${thrWaspada} ppm | Bahaya >= ${thrBahaya} ppm`;
+        document.getElementById('server-info').textContent =
+          `Server: ${latData.server_os}/${latData.server_arch} | Telegram: ${latData.telegram_enabled ? 'Aktif' : 'Belum diatur'}`;
+
+        if (latData.latest) {
+          const r = latData.latest;
+          const badge = document.getElementById('status-badge');
+          badge.textContent = r.status;
+          badge.className = `badge ${r.status}`;
+          document.getElementById('ppm-val').textContent = r.ppm.toFixed(1);
+          document.getElementById('adc-val').textContent = r.raw_adc;
+          document.getElementById('device-val').textContent = r.device_id;
+          document.getElementById('time-val').textContent = fmtTime(r.timestamp);
+        }
+
+        drawChart(hist);
+
+        const tbody = document.getElementById('history-body');
+        const recent = hist.slice(-10).reverse();
+        if (recent.length) {
+          tbody.innerHTML = recent.map(r => `
+            <tr>
+              <td>${fmtTime(r.timestamp)}</td>
+              <td>${r.device_id}</td>
+              <td>${r.raw_adc}</td>
+              <td>${r.ppm.toFixed(1)}</td>
+              <td><span class="badge ${r.status}" style="font-size:0.78rem;padding:2px 8px;">${r.status}</span></td>
+            </tr>
+          `).join('');
+        }
+      } catch (e) {
+        document.getElementById('server-info').textContent = 'Gagal mengambil data dari server.';
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>

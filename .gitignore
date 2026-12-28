@@ -1,0 +1,19 @@
+# Rust build artifacts
+backend/target/
+**/target/
+
+# Secrets & local environment
+.env
+.env.*
+*.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
