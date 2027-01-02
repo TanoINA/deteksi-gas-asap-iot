@@ -11,7 +11,7 @@ use std::{
     env,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HISTORY: usize = 60;
@@ -48,6 +48,11 @@ struct SensorRecord {
     ppm: f32,
     status: AirStatus,
     timestamp: u64,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
 }
 
 #[derive(Serialize)]
@@ -100,6 +105,54 @@ fn classify_status(ppm: f32, waspada: f32, bahaya: f32) -> AirStatus {
     }
 }
 
+fn validate_payload(payload: SensorPayload) -> Result<SensorPayload, String> {
+    let device_id = payload.device_id.trim().to_string();
+    if device_id.is_empty() || device_id.len() > 64 {
+        return Err("device_id harus diisi (maksimal 64 karakter)".to_string());
+    }
+    if !payload.ppm.is_finite() || payload.ppm < 0.0 || payload.ppm > 100_000.0 {
+        return Err("nilai ppm tidak valid (harus 0 sampai 100000)".to_string());
+    }
+    if payload.raw_adc > 4095 {
+        return Err("nilai raw_adc tidak valid (harus 0 sampai 4095)".to_string());
+    }
+    Ok(SensorPayload {
+        device_id,
+        raw_adc: payload.raw_adc,
+        ppm: payload.ppm,
+    })
+}
+
+fn should_send_alert(
+    status: AirStatus,
+    now_ts: u64,
+    last: &mut (u64, Option<AirStatus>),
+    cooldown_secs: u64,
+) -> bool {
+    match status {
+        AirStatus::Aman => {
+            last.1 = Some(AirStatus::Aman);
+            false
+        }
+        AirStatus::Bahaya => {
+            if last.1 != Some(AirStatus::Bahaya) || now_ts.saturating_sub(last.0) >= cooldown_secs {
+                *last = (now_ts, Some(AirStatus::Bahaya));
+                true
+            } else {
+                false
+            }
+        }
+        AirStatus::Waspada => {
+            if now_ts.saturating_sub(last.0) >= cooldown_secs {
+                *last = (now_ts, Some(AirStatus::Waspada));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 async fn index_handler() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
@@ -116,7 +169,7 @@ async fn latest_handler(State(state): State<Arc<AppState>>) -> Json<LatestRespon
     let latest = state
         .history
         .lock()
-        .expect("history lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .back()
         .cloned();
     Json(LatestResponse {
@@ -134,7 +187,7 @@ async fn history_handler(State(state): State<Arc<AppState>>) -> Json<Vec<SensorR
     let items = state
         .history
         .lock()
-        .expect("history lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .cloned()
         .collect();
@@ -144,7 +197,10 @@ async fn history_handler(State(state): State<Arc<AppState>>) -> Json<Vec<SensorR
 async fn ingest_sensor(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SensorPayload>,
-) -> (StatusCode, Json<SensorRecord>) {
+) -> Result<(StatusCode, Json<SensorRecord>), (StatusCode, Json<ErrorResponse>)> {
+    let payload = validate_payload(payload)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
+
     let ts = now_unix();
     let status = classify_status(
         payload.ppm,
@@ -160,7 +216,7 @@ async fn ingest_sensor(
     };
 
     {
-        let mut hist = state.history.lock().expect("history lock poisoned");
+        let mut hist = state.history.lock().unwrap_or_else(|e| e.into_inner());
         if hist.len() >= MAX_HISTORY {
             hist.pop_front();
         }
@@ -176,29 +232,20 @@ async fn ingest_sensor(
         record.status.as_str()
     );
 
-    if matches!(record.status, AirStatus::Waspada | AirStatus::Bahaya) {
-        let should_send = {
-            let mut last = state.last_alert.lock().expect("alert lock poisoned");
-            let escalated =
-                record.status == AirStatus::Bahaya && last.1 != Some(AirStatus::Bahaya);
-            if escalated || ts.saturating_sub(last.0) >= state.config.alert_cooldown_secs {
-                *last = (ts, Some(record.status));
-                true
-            } else {
-                false
-            }
-        };
+    let send_alert = {
+        let mut last = state.last_alert.lock().unwrap_or_else(|e| e.into_inner());
+        should_send_alert(record.status, ts, &mut last, state.config.alert_cooldown_secs)
+    };
 
-        if should_send {
-            let state_clone = Arc::clone(&state);
-            let rec_clone = record.clone();
-            tokio::spawn(async move {
-                send_telegram_alert(&state_clone, &rec_clone).await;
-            });
-        }
+    if send_alert {
+        let state_clone = Arc::clone(&state);
+        let rec_clone = record.clone();
+        tokio::spawn(async move {
+            send_telegram_alert(&state_clone, &rec_clone).await;
+        });
     }
 
-    (StatusCode::CREATED, Json(record))
+    Ok((StatusCode::CREATED, Json(record)))
 }
 
 async fn send_telegram_alert(state: &AppState, rec: &SensorRecord) {
@@ -247,14 +294,25 @@ fn load_config() -> Config {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
-    let threshold_waspada = env::var("THRESHOLD_WASPADA")
+    let mut threshold_waspada: f32 = env::var("THRESHOLD_WASPADA")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300.0);
-    let threshold_bahaya = env::var("THRESHOLD_BAHAYA")
+    let mut threshold_bahaya: f32 = env::var("THRESHOLD_BAHAYA")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(700.0);
+    if !threshold_waspada.is_finite()
+        || threshold_waspada < 0.0
+        || !threshold_bahaya.is_finite()
+        || threshold_bahaya <= threshold_waspada
+    {
+        eprintln!(
+            "[CONFIG] Nilai ambang tidak valid ({threshold_waspada}, {threshold_bahaya}), kembali ke default (300.0, 700.0)."
+        );
+        threshold_waspada = 300.0;
+        threshold_bahaya = 700.0;
+    }
     let alert_cooldown_secs = env::var("ALERT_COOLDOWN_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -276,11 +334,15 @@ fn load_config() -> Config {
 async fn main() {
     let config = load_config();
     let port = config.port;
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let state = Arc::new(AppState {
         config,
         history: Mutex::new(VecDeque::with_capacity(MAX_HISTORY)),
         last_alert: Mutex::new((0, None)),
-        http_client: reqwest::Client::new(),
+        http_client,
     });
 
     let app = Router::new()
@@ -315,5 +377,65 @@ mod tests {
         assert_eq!(classify_status(300.0, 300.0, 700.0), AirStatus::Waspada);
         assert_eq!(classify_status(699.9, 300.0, 700.0), AirStatus::Waspada);
         assert_eq!(classify_status(700.0, 300.0, 700.0), AirStatus::Bahaya);
+    }
+
+    #[test]
+    fn alert_escalation_cooldown_and_reset_work() {
+        let mut last = (0, None);
+        assert!(!should_send_alert(AirStatus::Aman, 100, &mut last, 60));
+        assert!(should_send_alert(AirStatus::Waspada, 100, &mut last, 60));
+        assert!(!should_send_alert(AirStatus::Waspada, 110, &mut last, 60));
+        assert!(should_send_alert(AirStatus::Bahaya, 115, &mut last, 60));
+        assert!(!should_send_alert(AirStatus::Bahaya, 120, &mut last, 60));
+        assert!(!should_send_alert(AirStatus::Aman, 125, &mut last, 60));
+        assert!(should_send_alert(AirStatus::Bahaya, 130, &mut last, 60));
+        assert!(should_send_alert(AirStatus::Waspada, 195, &mut last, 60));
+    }
+
+    #[test]
+    fn validate_payload_checks_bounds() {
+        let empty = SensorPayload {
+            device_id: "   ".to_string(),
+            raw_adc: 200,
+            ppm: 100.0,
+        };
+        assert!(validate_payload(empty).is_err());
+
+        let too_long = SensorPayload {
+            device_id: "a".repeat(65),
+            raw_adc: 200,
+            ppm: 100.0,
+        };
+        assert!(validate_payload(too_long).is_err());
+
+        let neg_ppm = SensorPayload {
+            device_id: "esp-1".to_string(),
+            raw_adc: 200,
+            ppm: -1.0,
+        };
+        assert!(validate_payload(neg_ppm).is_err());
+
+        let nan_ppm = SensorPayload {
+            device_id: "esp-1".to_string(),
+            raw_adc: 200,
+            ppm: f32::NAN,
+        };
+        assert!(validate_payload(nan_ppm).is_err());
+
+        let bad_adc = SensorPayload {
+            device_id: "esp-1".to_string(),
+            raw_adc: 5000,
+            ppm: 100.0,
+        };
+        assert!(validate_payload(bad_adc).is_err());
+
+        let ok = validate_payload(SensorPayload {
+            device_id: "  esp-1  ".to_string(),
+            raw_adc: 250,
+            ppm: 150.5,
+        })
+        .expect("valid payload");
+        assert_eq!(ok.device_id, "esp-1");
+        assert_eq!(ok.raw_adc, 250);
     }
 }

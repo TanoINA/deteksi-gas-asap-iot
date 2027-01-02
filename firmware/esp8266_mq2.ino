@@ -23,7 +23,21 @@ const int PIN_LED    = D2;
 const float THRESHOLD_WASPADA = 300.0;
 const float THRESHOLD_BAHAYA  = 700.0;
 
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_RETRY_INTERVAL_MS  = 10000;
+const uint16_t HTTP_TIMEOUT_MS              = 3000;
+
 int baselineAdc = 120;
+unsigned long lastWifiRetry = 0;
+
+int readMq2Adc() {
+  long sum = 0;
+  for (int i = 0; i < 5; i++) {
+    sum += analogRead(PIN_MQ2);
+    delay(10);
+  }
+  return (int)(sum / 5);
+}
 
 void setup() {
   Serial.begin(115200);
@@ -32,26 +46,39 @@ void setup() {
   digitalWrite(PIN_BUZZER, LOW);
   digitalWrite(PIN_LED, LOW);
 
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+
   Serial.print("Menghubungkan Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) {
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
     delay(500);
     Serial.print(".");
   }
-  Serial.println("\nWi-Fi terhubung. IP: " + WiFi.localIP().toString());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWi-Fi terhubung. IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nWi-Fi belum terhubung, alarm lokal tetap aktif dan akan coba ulang otomatis.");
+    lastWifiRetry = millis();
+  }
 
-  // Kalibrasi sederhana udara bersih (rata-rata 10 pembacaan awal)
+  // Catatan: sensor MQ-2 butuh pemanasan awal sekitar 20-30 detik saat baru dinyalakan.
   long sum = 0;
   for (int i = 0; i < 10; i++) {
-    sum += analogRead(PIN_MQ2);
+    sum += readMq2Adc();
     delay(200);
   }
-  baselineAdc = sum / 10;
+  baselineAdc = (int)(sum / 10);
   Serial.println("Baseline ADC udara bersih: " + String(baselineAdc));
 }
 
 float estimatePpm(int rawAdc) {
-  int delta = max(0, rawAdc - baselineAdc);
+  int delta = rawAdc - baselineAdc;
+  if (delta < 0) {
+    delta = 0;
+  }
   // Pemetaan awal proporsional untuk pengujian prototipe (disesuaikan saat kalibrasi fisik)
   return (float)delta * 1.8;
 }
@@ -70,13 +97,14 @@ void updateLocalAlarm(float ppm) {
 }
 
 void loop() {
-  int rawAdc = analogRead(PIN_MQ2);
+  int rawAdc = readMq2Adc();
   float ppm = estimatePpm(rawAdc);
   updateLocalAlarm(ppm);
 
   if (WiFi.status() == WL_CONNECTED) {
     WiFiClient client;
     HTTPClient http;
+    http.setTimeout(HTTP_TIMEOUT_MS);
     http.begin(client, SERVER_URL);
     http.addHeader("Content-Type", "application/json");
 
@@ -85,8 +113,18 @@ void loop() {
                   ",\"ppm\":" + String(ppm, 1) + "}";
 
     int code = http.POST(body);
-    Serial.printf("ADC=%d PPM=%.1f HTTP=%d\n", rawAdc, ppm, code);
+    if (code <= 0) {
+      Serial.printf("ADC=%d PPM=%.1f HTTP_ERR=%s\n", rawAdc, ppm, http.errorToString(code).c_str());
+    } else if (code != 201) {
+      Serial.printf("ADC=%d PPM=%.1f HTTP_UNEXPECTED=%d\n", rawAdc, ppm, code);
+    } else {
+      Serial.printf("ADC=%d PPM=%.1f HTTP=%d\n", rawAdc, ppm, code);
+    }
     http.end();
+  } else if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
+    lastWifiRetry = millis();
+    Serial.println("Mencoba menghubungkan ulang Wi-Fi...");
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
 
   delay(2000);

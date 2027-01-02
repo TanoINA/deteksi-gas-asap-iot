@@ -143,20 +143,22 @@
 
     <section class="card">
       <h2 class="section-title">Riwayat Pembacaan Terbaru</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Waktu</th>
-            <th>Perangkat</th>
-            <th>ADC</th>
-            <th>Kadar (ppm)</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody id="history-body">
-          <tr><td colspan="5" style="color:var(--muted);">Belum ada data masuk.</td></tr>
-        </tbody>
-      </table>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Waktu</th>
+              <th>Perangkat</th>
+              <th>ADC</th>
+              <th>Kadar (ppm)</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="history-body">
+            <tr><td colspan="5" style="color:var(--muted);">Belum ada data masuk.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </main>
 
@@ -182,14 +184,68 @@
         : pad + (idx / (items.length - 1)) * (w - pad * 2);
 
       const pts = items.map((it, idx) => `${xOf(idx).toFixed(1)},${yOf(it.ppm).toFixed(1)}`).join(' ');
+      const lastIdx = items.length - 1;
+      const lastX = xOf(lastIdx).toFixed(1);
+      const lastY = yOf(items[lastIdx].ppm).toFixed(1);
       const yW = yOf(thrWaspada).toFixed(1);
       const yB = yOf(thrBahaya).toFixed(1);
+      const lineSvg = items.length >= 2
+        ? `<polyline fill="none" stroke="#181a1f" stroke-width="2" points="${pts}"/>`
+        : '';
 
       svg.innerHTML = `
         <line x1="${pad}" y1="${yB}" x2="${w - pad}" y2="${yB}" stroke="#b42318" stroke-dasharray="4 4" stroke-width="1"/>
         <line x1="${pad}" y1="${yW}" x2="${w - pad}" y2="${yW}" stroke="#9a5b00" stroke-dasharray="4 4" stroke-width="1"/>
-        <polyline fill="none" stroke="#181a1f" stroke-width="2" points="${pts}"/>
+        ${lineSvg}
+        <circle cx="${lastX}" cy="${lastY}" r="4" fill="#181a1f"/>
       `;
+    }
+
+    const VALID_STATUSES = ['Aman', 'Waspada', 'Bahaya'];
+
+    function renderHistoryRows(recent) {
+      const tbody = document.getElementById('history-body');
+      tbody.textContent = '';
+      if (!recent.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 5;
+        td.style.color = 'var(--muted)';
+        td.textContent = 'Belum ada data masuk.';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const r of recent) {
+        const tr = document.createElement('tr');
+
+        const tdTime = document.createElement('td');
+        tdTime.textContent = fmtTime(r.timestamp);
+        tr.appendChild(tdTime);
+
+        const tdDev = document.createElement('td');
+        tdDev.textContent = r.device_id;
+        tr.appendChild(tdDev);
+
+        const tdAdc = document.createElement('td');
+        tdAdc.textContent = String(r.raw_adc);
+        tr.appendChild(tdAdc);
+
+        const tdPpm = document.createElement('td');
+        tdPpm.textContent = Number(r.ppm).toFixed(1);
+        tr.appendChild(tdPpm);
+
+        const tdStatus = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = VALID_STATUSES.includes(r.status) ? `badge ${r.status}` : 'badge';
+        badge.style.fontSize = '0.78rem';
+        badge.style.padding = '2px 8px';
+        badge.textContent = r.status;
+        tdStatus.appendChild(badge);
+        tr.appendChild(tdStatus);
+
+        tbody.appendChild(tr);
+      }
     }
 
     async function refresh() {
@@ -198,6 +254,9 @@
           fetch('/api/latest'),
           fetch('/api/history')
         ]);
+        if (!latRes.ok || !histRes.ok) {
+          throw new Error('HTTP error');
+        }
         const latData = await latRes.json();
         const hist = await histRes.json();
 
@@ -212,35 +271,25 @@
           const r = latData.latest;
           const badge = document.getElementById('status-badge');
           badge.textContent = r.status;
-          badge.className = `badge ${r.status}`;
-          document.getElementById('ppm-val').textContent = r.ppm.toFixed(1);
+          badge.className = VALID_STATUSES.includes(r.status) ? `badge ${r.status}` : 'badge';
+          document.getElementById('ppm-val').textContent = Number(r.ppm).toFixed(1);
           document.getElementById('adc-val').textContent = r.raw_adc;
           document.getElementById('device-val').textContent = r.device_id;
           document.getElementById('time-val').textContent = fmtTime(r.timestamp);
         }
 
         drawChart(hist);
-
-        const tbody = document.getElementById('history-body');
-        const recent = hist.slice(-10).reverse();
-        if (recent.length) {
-          tbody.innerHTML = recent.map(r => `
-            <tr>
-              <td>${fmtTime(r.timestamp)}</td>
-              <td>${r.device_id}</td>
-              <td>${r.raw_adc}</td>
-              <td>${r.ppm.toFixed(1)}</td>
-              <td><span class="badge ${r.status}" style="font-size:0.78rem;padding:2px 8px;">${r.status}</span></td>
-            </tr>
-          `).join('');
-        }
+        renderHistoryRows(hist.slice(-10).reverse());
       } catch (e) {
         document.getElementById('server-info').textContent = 'Gagal mengambil data dari server.';
       }
     }
 
-    refresh();
-    setInterval(refresh, 2000);
+    async function poll() {
+      await refresh();
+      setTimeout(poll, 2000);
+    }
+    poll();
   </script>
 </body>
 </html>
